@@ -1,0 +1,6 @@
+{
+  "name": "SMART BULLION FX",
+  "description": "Free international financial chart analysis and educational community platform for Gold (XAUUSD), Silver (XAGUSD), Forex, and Cryptocurrency.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
