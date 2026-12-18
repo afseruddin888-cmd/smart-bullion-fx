@@ -1,9 +1,9 @@
-services:
+﻿services:
   - type: web
     name: smart-bullion-fx
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build
+    buildCommand: npm install --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -11,3 +11,4 @@ services:
         value: production
       - key: NODE_VERSION
         value: 22
+
