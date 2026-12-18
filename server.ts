@@ -422,41 +422,82 @@ async function fetchBinanceTicker(binanceSymbol: string): Promise<{
   low24h: number;
   volume24h: number;
 } | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2200);
-  try {
-    const url = `https://api.binance.com/api/v3/ticker/24hr?symbol=${binanceSymbol}`;
-    const res = await fetch(url, {signal: controller.signal});
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      lastPrice?: string;
-      bidPrice?: string;
-      askPrice?: string;
-      priceChange?: string;
-      priceChangePercent?: string;
-      highPrice?: string;
-      lowPrice?: string;
-      volume?: string;
-    };
-    if (!data.lastPrice) return null;
-    const price = Number(data.lastPrice);
-    return {
-      price,
-      bid: Number(data.bidPrice || price),
-      ask: Number(data.askPrice || price),
-      change24h: Number(data.priceChange ?? 0),
-      changePercent24h: Number(data.priceChangePercent ?? 0),
-      high24h: Number(data.highPrice ?? price),
-      low24h: Number(data.lowPrice ?? price),
-      volume24h: Number(data.volume ?? 0),
-    };
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
+  const endpoints = [
+    "https://api.binance.com",
+    "https://api1.binance.com",
+  ];
 
+  for (const endpoint of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+
+    try {
+      const url = `${endpoint}/api/v3/ticker/24hr?symbol=${binanceSymbol}`;
+      const res = await fetch(url, { signal: controller.signal });
+
+      if (!res.ok) {
+        console.warn(
+          `[Binance] ${binanceSymbol} ${endpoint} HTTP ${res.status}`
+        );
+        continue;
+      }
+
+      const data = (await res.json()) as {
+        lastPrice?: string;
+        bidPrice?: string;
+        askPrice?: string;
+        priceChange?: string;
+        priceChangePercent?: string;
+        highPrice?: string;
+        lowPrice?: string;
+        volume?: string;
+      };
+
+      const price = Number(data.lastPrice);
+
+      if (!Number.isFinite(price) || price <= 0) {
+        console.warn(`[Binance] ${binanceSymbol} invalid price from ${endpoint}`);
+        continue;
+      }
+
+      const bid = Number(data.bidPrice || price);
+      const ask = Number(data.askPrice || price);
+
+      if (
+        !Number.isFinite(bid) ||
+        !Number.isFinite(ask) ||
+        bid <= 0 ||
+        ask <= 0
+      ) {
+        console.warn(`[Binance] ${binanceSymbol} invalid bid/ask from ${endpoint}`);
+        continue;
+      }
+
+      if (endpoint !== endpoints[0]) {
+        console.info(`[Binance] ${binanceSymbol} connected through fallback ${endpoint}`);
+      }
+
+      return {
+        price,
+        bid,
+        ask,
+        change24h: Number(data.priceChange ?? 0),
+        changePercent24h: Number(data.priceChangePercent ?? 0),
+        high24h: Number(data.highPrice ?? price),
+        low24h: Number(data.lowPrice ?? price),
+        volume24h: Number(data.volume ?? 0),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`[Binance] ${binanceSymbol} ${endpoint} error: ${message}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  console.error(`[Binance] ${binanceSymbol} failed on all endpoints`);
+  return null;
+}
 async function getCandlesForSymbol(
   symbol: string,
   timeframe: Timeframe,
