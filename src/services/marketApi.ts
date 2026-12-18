@@ -8,27 +8,53 @@
 } from '../types/market';
 
 const BIQUOTE_CANDLE_INTERVALS: Partial<Record<Timeframe, string>> = {
+  '1m': '1m',
   '5m': '5m',
   '15m': '15m',
+  '30m': '30m',
   '1h': '1h',
   '4h': '4h',
   '1d': '1d',
 };
 
-let biquoteQuoteCache: {quote: MarketQuote; expiresAt: number} | null = null;
+const BIQUOTE_SYMBOLS = new Set([
+  'XAUUSD',
+  'XAGUSD',
+  'EURUSD',
+  'GBPUSD',
+  'USDJPY',
+  'USDCHF',
+  'AUDUSD',
+  'USDCAD',
+  'NZDUSD',
+  'EURJPY',
+  'GBPJPY',
+  'EURGBP',
+  'XPTUSD',
+]);
 
-async function fetchBiquoteSilverQuote(
+const biquoteQuoteCache = new Map<
+  string,
+  { quote: MarketQuote; expiresAt: number }
+>();
+
+async function fetchBiquoteQuote(
+  symbol: string,
   existingQuote: MarketQuote
 ): Promise<MarketQuote | null> {
-  if (biquoteQuoteCache && Date.now() < biquoteQuoteCache.expiresAt) {
-    return biquoteQuoteCache.quote;
+  if (!BIQUOTE_SYMBOLS.has(symbol)) return null;
+
+  const cached = biquoteQuoteCache.get(symbol);
+  if (cached && Date.now() < cached.expiresAt) {
+    return { ...existingQuote, ...cached.quote };
   }
 
   try {
-    const res = await fetch('https://biquote.io/api/XAGUSD');
+    const res = await fetch(`https://biquote.io/api/${symbol}`);
     if (!res.ok) return null;
 
     const data = (await res.json()) as {
+      symbol?: string;
       bid?: number;
       ask?: number;
       mid?: number;
@@ -48,6 +74,7 @@ async function fetchBiquoteSilverQuote(
     const updatedAt = data.timestamp ? Date.parse(data.timestamp) : Date.now();
 
     if (
+      (data.symbol && data.symbol !== symbol) ||
       !Number.isFinite(bid) ||
       !Number.isFinite(ask) ||
       !Number.isFinite(mid) ||
@@ -56,12 +83,14 @@ async function fetchBiquoteSilverQuote(
       ask < bid ||
       mid <= 0 ||
       data.stale === true ||
-      (Number.isFinite(data.quoteAgeSeconds) && Number(data.quoteAgeSeconds) > 120)
+      (Number.isFinite(data.quoteAgeSeconds) &&
+        Number(data.quoteAgeSeconds) > 120)
     ) {
       return null;
     }
 
     const previousPrice = mid / (1 + changePercent / 100);
+
     const quote: MarketQuote = {
       ...existingQuote,
       price: mid,
@@ -69,18 +98,22 @@ async function fetchBiquoteSilverQuote(
       ask,
       change24h: mid - previousPrice,
       changePercent24h: changePercent,
-      high24h: Number.isFinite(data.high) ? Number(data.high) : existingQuote.high24h,
-      low24h: Number.isFinite(data.low) ? Number(data.low) : existingQuote.low24h,
+      high24h: Number.isFinite(data.high)
+        ? Number(data.high)
+        : existingQuote.high24h,
+      low24h: Number.isFinite(data.low)
+        ? Number(data.low)
+        : existingQuote.low24h,
       volume24h: null,
       marketStatus: data.marketState === 'open' ? 'open' : 'closed',
       dataSource: 'indicative',
       updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
     };
 
-    biquoteQuoteCache = {
+    biquoteQuoteCache.set(symbol, {
       quote,
       expiresAt: Date.now() + 30_000,
-    };
+    });
 
     return quote;
   } catch {
@@ -93,11 +126,14 @@ export async function fetchMarketQuotes(extraSymbols: string[] = []): Promise<{
   catalog: MarketInstrument[];
 }> {
   const params = new URLSearchParams();
+
   if (extraSymbols.length > 0) {
     params.set('extra', extraSymbols.join(','));
   }
+
   const qs = params.toString();
   const res = await fetch(`/api/market/quotes${qs ? `?${qs}` : ''}`);
+
   if (!res.ok) {
     throw new Error('Failed to fetch market quotes');
   }
@@ -107,15 +143,21 @@ export async function fetchMarketQuotes(extraSymbols: string[] = []): Promise<{
     catalog: MarketInstrument[];
   };
 
-  const silverIndex = result.quotes.findIndex((quote) => quote.symbol === 'XAGUSD');
-  if (silverIndex >= 0) {
-    const indicativeQuote = await fetchBiquoteSilverQuote(result.quotes[silverIndex]);
-    if (indicativeQuote) {
-      result.quotes[silverIndex] = indicativeQuote;
-    }
-  }
+  const updatedQuotes = await Promise.all(
+    result.quotes.map(async (quote) => {
+      const indicativeQuote = await fetchBiquoteQuote(
+        quote.symbol,
+        quote
+      );
 
-  return result;
+      return indicativeQuote ?? quote;
+    })
+  );
+
+  return {
+    ...result,
+    quotes: updatedQuotes,
+  };
 }
 
 export async function fetchMarketCandles(
@@ -123,12 +165,13 @@ export async function fetchMarketCandles(
   timeframe: Timeframe,
   limit = 260
 ): Promise<CandlesResponse> {
-  if (symbol === 'XAGUSD' && BIQUOTE_CANDLE_INTERVALS[timeframe]) {
+  const interval = BIQUOTE_CANDLE_INTERVALS[timeframe];
+
+  if (BIQUOTE_SYMBOLS.has(symbol) && interval) {
     try {
-      const interval = BIQUOTE_CANDLE_INTERVALS[timeframe]!;
       const safeLimit = Math.max(30, Math.min(500, limit));
       const res = await fetch(
-        `https://biquote.io/api/XAGUSD/ohlc?interval=${interval}&limit=${safeLimit}`
+        `https://biquote.io/api/${symbol}/ohlc?interval=${interval}&limit=${safeLimit}`
       );
 
       if (res.ok) {
@@ -142,10 +185,15 @@ export async function fetchMarketCandles(
             low: number;
             close: number;
             volume?: number;
+            tickVolume?: number;
           }>;
         };
 
-        if (data.symbol === 'XAGUSD' && Array.isArray(data.bars) && data.bars.length > 0) {
+        if (
+          (!data.symbol || data.symbol === symbol) &&
+          Array.isArray(data.bars) &&
+          data.bars.length > 0
+        ) {
           const candles = data.bars
             .map((bar) => ({
               time: Math.floor(Date.parse(bar.openTime) / 1000),
@@ -153,7 +201,7 @@ export async function fetchMarketCandles(
               high: Number(bar.high),
               low: Number(bar.low),
               close: Number(bar.close),
-              volume: 0,
+              volume: Number(bar.tickVolume ?? bar.volume ?? 0),
             }))
             .filter(
               (bar) =>
@@ -162,6 +210,7 @@ export async function fetchMarketCandles(
                 Number.isFinite(bar.high) &&
                 Number.isFinite(bar.low) &&
                 Number.isFinite(bar.close) &&
+                Number.isFinite(bar.volume) &&
                 bar.open > 0 &&
                 bar.high > 0 &&
                 bar.low > 0 &&
@@ -172,7 +221,7 @@ export async function fetchMarketCandles(
 
           if (candles.length > 0) {
             return {
-              symbol: 'XAGUSD',
+              symbol,
               timeframe,
               dataSource: 'indicative',
               candles,
@@ -191,10 +240,13 @@ export async function fetchMarketCandles(
     timeframe,
     limit: String(limit),
   });
+
   const res = await fetch(`/api/market/candles?${params.toString()}`);
+
   if (!res.ok) {
     throw new Error('Failed to fetch chart candles');
   }
+
   return (await res.json()) as CandlesResponse;
 }
 
@@ -203,17 +255,27 @@ export async function fetchMarketNews(): Promise<{
   disclaimer: string;
 }> {
   const res = await fetch('/api/news');
+
   if (!res.ok) {
     throw new Error('Failed to fetch financial news');
   }
-  return (await res.json()) as {items: MarketNewsItem[]; disclaimer: string};
+
+  return (await res.json()) as {
+    items: MarketNewsItem[];
+    disclaimer: string;
+  };
 }
 
 export async function fetchEconomicCalendar(): Promise<EconomicEventItem[]> {
   const res = await fetch('/api/calendar');
+
   if (!res.ok) {
     throw new Error('Failed to fetch economic calendar');
   }
-  const data = (await res.json()) as {events: EconomicEventItem[]};
+
+  const data = (await res.json()) as {
+    events: EconomicEventItem[];
+  };
+
   return data.events;
 }
