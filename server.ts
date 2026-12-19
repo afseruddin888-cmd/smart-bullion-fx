@@ -64,30 +64,34 @@ const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
   '1M': 2592000,
 };
 
-const BINANCE_INTERVAL: Partial<Record<Timeframe, string>> = {
-  '1m': '1m',
-  '3m': '3m',
-  '5m': '5m',
-  '15m': '15m',
-  '30m': '30m',
-  '1h': '1h',
-  '2h': '2h',
-  '4h': '4h',
-  '6h': '6h',
-  '12h': '12h',
-  '1d': '1d',
-  '3d': '3d',
-  '1w': '1w',
-  '1M': '1M',
+const KRAKEN_INTERVAL: Partial<Record<Timeframe, number>> = {
+  '1m': 1,
+  '5m': 5,
+  '15m': 15,
+  '30m': 30,
+  '1h': 60,
+  '4h': 240,
+  '1d': 1440,
+  '1w': 10080,
 };
 
-const BINANCE_SYMBOL_MAP: Record<string, string> = {
-  BTCUSD: 'BTCUSDT',
-  ETHUSD: 'ETHUSDT',
-  SOLUSD: 'SOLUSDT',
-  BNBUSD: 'BNBUSDT',
-  XRPUSD: 'XRPUSDT',
-  ADAUSD: 'ADAUSDT',
+const KRAKEN_PAIR_MAP: Record<string, string> = {
+  BTCUSD: 'XBTUSD',
+  ETHUSD: 'ETHUSD',
+};
+
+const COINBASE_PRODUCT_MAP: Record<string, string> = {
+  BTCUSD: 'BTC-USD',
+  ETHUSD: 'ETH-USD',
+};
+
+const COINBASE_GRANULARITY: Partial<Record<Timeframe, number>> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '6h': 21600,
+  '1d': 86400,
 };
 
 // Twelve Data is an optional market-data adapter for metals and FX.
@@ -366,53 +370,169 @@ function generateSimulatedCandles(
   return candles;
 }
 
-async function fetchBinanceCandles(
-  binanceSymbol: string,
+async function fetchKrakenCandles(
+  symbol: string,
   timeframe: Timeframe,
   limit: number
 ): Promise<CandlePoint[] | null> {
-  const interval = BINANCE_INTERVAL[timeframe];
-  if (!interval) return null;
+  const pair = KRAKEN_PAIR_MAP[symbol];
+  const interval = KRAKEN_INTERVAL[timeframe];
+  if (!pair || !interval) return null;
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), 8000);
+
   try {
-    const url = `https://api.binance.com/api/v3/klines?symbol=${binanceSymbol}&interval=${interval}&limit=${limit}`;
+    const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}`;
     const res = await fetch(url, {signal: controller.signal});
     if (!res.ok) return null;
-    const raw = (await res.json()) as Array<[number, string, string, string, string, string]>;
-    if (!Array.isArray(raw) || raw.length === 0) return null;
-    return raw.map((row) => ({
-      time: Math.floor(row[0] / 1000),
+
+    const payload = await res.json() as {
+      error?: string[];
+      result?: Record<string, unknown>;
+    };
+
+    if (payload.error?.length || !payload.result) return null;
+
+    const key = Object.keys(payload.result).find((item) => item !== 'last');
+    if (!key) return null;
+
+    const rows = payload.result[key] as unknown[][];
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    const candles = rows.map((row) => ({
+      time: Number(row[0]),
       open: Number(row[1]),
       high: Number(row[2]),
       low: Number(row[3]),
       close: Number(row[4]),
-      volume: Number(row[5]),
-    }));
-  } catch {
+      volume: Number(row[6]),
+    })).filter((c) =>
+      Number.isFinite(c.time) &&
+      Number.isFinite(c.open) && c.open > 0 &&
+      Number.isFinite(c.high) && c.high > 0 &&
+      Number.isFinite(c.low) && c.low > 0 &&
+      Number.isFinite(c.close) && c.close > 0 &&
+      Number.isFinite(c.volume) && c.volume >= 0
+    ).sort((a, b) => a.time - b.time);
+
+    return candles.slice(-limit);
+  } catch (error) {
+    console.warn(`[Kraken] ${symbol} candles error:`, error);
     return null;
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function fetchBinance52WeekRange(
-  binanceSymbol: string
-): Promise<{high52w: number; low52w: number} | null> {
-  const cached = range52wCache.get(binanceSymbol);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.data;
+async function fetchCoinbaseCandles(
+  symbol: string,
+  timeframe: Timeframe,
+  limit: number
+): Promise<CandlePoint[] | null> {
+  const product = COINBASE_PRODUCT_MAP[symbol];
+  const granularity = COINBASE_GRANULARITY[timeframe];
+  if (!product || !granularity) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const url = `https://api.exchange.coinbase.com/products/${product}/candles?granularity=${granularity}`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {Accept: 'application/json'},
+    });
+    if (!res.ok) return null;
+
+    const rows = await res.json() as number[][];
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    const candles = rows.map((row) => ({
+      time: Number(row[0]),
+      low: Number(row[1]),
+      high: Number(row[2]),
+      open: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    })).filter((c) =>
+      Number.isFinite(c.time) &&
+      Number.isFinite(c.open) && c.open > 0 &&
+      Number.isFinite(c.high) && c.high > 0 &&
+      Number.isFinite(c.low) && c.low > 0 &&
+      Number.isFinite(c.close) && c.close > 0 &&
+      Number.isFinite(c.volume) && c.volume >= 0
+    ).sort((a, b) => a.time - b.time);
+
+    return candles.slice(-limit);
+  } catch (error) {
+    console.warn(`[Coinbase] ${symbol} candles error:`, error);
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
-  const weekly = await fetchBinanceCandles(binanceSymbol, '1w', 52);
-  if (!weekly || weekly.length === 0) return null;
-  const high52w = Math.max(...weekly.map((c) => c.high));
-  const low52w = Math.min(...weekly.map((c) => c.low));
-  const payload = {high52w, low52w};
-  range52wCache.set(binanceSymbol, {data: payload, expiresAt: Date.now() + 300_000});
-  return payload;
 }
 
-async function fetchBinanceTicker(binanceSymbol: string): Promise<{
+async function fetchKraken52WeekRange(
+  symbol: string
+): Promise<{high52w: number; low52w: number} | null> {
+  const pair = KRAKEN_PAIR_MAP[symbol];
+  if (!pair) return null;
+
+  const cached = range52wCache.get(symbol);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=10080`;
+    const res = await fetch(url, {signal: controller.signal});
+    if (!res.ok) return null;
+
+    const payload = await res.json() as {
+      error?: string[];
+      result?: Record<string, unknown>;
+    };
+
+    if (payload.error?.length || !payload.result) return null;
+
+    const key = Object.keys(payload.result).find((item) => item !== 'last');
+    if (!key) return null;
+
+    const rows = payload.result[key] as unknown[][];
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+
+    const weekly = rows.slice(-52).map((row) => ({
+      high: Number(row[2]),
+      low: Number(row[3]),
+    })).filter((c) =>
+      Number.isFinite(c.high) && c.high > 0 &&
+      Number.isFinite(c.low) && c.low > 0
+    );
+
+    if (weekly.length === 0) return null;
+
+    const payloadRange = {
+      high52w: Math.max(...weekly.map((c) => c.high)),
+      low52w: Math.min(...weekly.map((c) => c.low)),
+    };
+
+    range52wCache.set(symbol, {
+      data: payloadRange,
+      expiresAt: Date.now() + 300_000,
+    });
+
+    return payloadRange;
+  } catch (error) {
+    console.warn(`[Kraken] ${symbol} 52-week range error:`, error);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type CryptoTicker = {
   price: number;
   bid: number;
   ask: number;
@@ -421,83 +541,133 @@ async function fetchBinanceTicker(binanceSymbol: string): Promise<{
   high24h: number;
   low24h: number;
   volume24h: number;
-} | null> {
-  const endpoints = [
-    "https://api.binance.com",
-    "https://api1.binance.com",
-  ];
+};
 
-  for (const endpoint of endpoints) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+async function fetchKrakenTicker(symbol: string): Promise<CryptoTicker | null> {
+  const pair = KRAKEN_PAIR_MAP[symbol];
+  if (!pair) return null;
 
-    try {
-      const url = `${endpoint}/api/v3/ticker/24hr?symbol=${binanceSymbol}`;
-      const res = await fetch(url, { signal: controller.signal });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
 
-      if (!res.ok) {
-        console.warn(
-          `[Binance] ${binanceSymbol} ${endpoint} HTTP ${res.status}`
-        );
-        continue;
-      }
+  try {
+    const url = `https://api.kraken.com/0/public/Ticker?pair=${pair}`;
+    const res = await fetch(url, {signal: controller.signal});
+    if (!res.ok) return null;
 
-      const data = (await res.json()) as {
-        lastPrice?: string;
-        bidPrice?: string;
-        askPrice?: string;
-        priceChange?: string;
-        priceChangePercent?: string;
-        highPrice?: string;
-        lowPrice?: string;
-        volume?: string;
-      };
+    const payload = await res.json() as {
+      error?: string[];
+      result?: Record<string, {
+        a?: string[];
+        b?: string[];
+        c?: string[];
+        h?: string[];
+        l?: string[];
+        o?: string;
+        v?: string[];
+      }>;
+    };
 
-      const price = Number(data.lastPrice);
+    if (payload.error?.length || !payload.result) return null;
 
-      if (!Number.isFinite(price) || price <= 0) {
-        console.warn(`[Binance] ${binanceSymbol} invalid price from ${endpoint}`);
-        continue;
-      }
+    const key = Object.keys(payload.result).find((item) => item !== 'last');
+    if (!key) return null;
 
-      const bid = Number(data.bidPrice || price);
-      const ask = Number(data.askPrice || price);
+    const t = payload.result[key];
+    const price = Number(t.c?.[0]);
+    const bid = Number(t.b?.[0]);
+    const ask = Number(t.a?.[0]);
+    const open = Number(t.o);
+    const high24h = Number(t.h?.[1] ?? t.h?.[0]);
+    const low24h = Number(t.l?.[1] ?? t.l?.[0]);
+    const volume24h = Number(t.v?.[1] ?? t.v?.[0]);
 
-      if (
-        !Number.isFinite(bid) ||
-        !Number.isFinite(ask) ||
-        bid <= 0 ||
-        ask <= 0
-      ) {
-        console.warn(`[Binance] ${binanceSymbol} invalid bid/ask from ${endpoint}`);
-        continue;
-      }
-
-      if (endpoint !== endpoints[0]) {
-        console.info(`[Binance] ${binanceSymbol} connected through fallback ${endpoint}`);
-      }
-
-      return {
-        price,
-        bid,
-        ask,
-        change24h: Number(data.priceChange ?? 0),
-        changePercent24h: Number(data.priceChangePercent ?? 0),
-        high24h: Number(data.highPrice ?? price),
-        low24h: Number(data.lowPrice ?? price),
-        volume24h: Number(data.volume ?? 0),
-      };
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`[Binance] ${binanceSymbol} ${endpoint} error: ${message}`);
-    } finally {
-      clearTimeout(timer);
+    if (![price, bid, ask, open, high24h, low24h, volume24h].every(Number.isFinite) ||
+        price <= 0 || bid <= 0 || ask <= 0 || open <= 0 ||
+        high24h <= 0 || low24h <= 0 || volume24h < 0) {
+      return null;
     }
-  }
 
-  console.error(`[Binance] ${binanceSymbol} failed on all endpoints`);
-  return null;
+    const change24h = price - open;
+
+    return {
+      price, bid, ask, change24h,
+      changePercent24h: (change24h / open) * 100,
+      high24h, low24h, volume24h,
+    };
+  } catch (error) {
+    console.warn(`[Kraken] ${symbol} ticker error:`, error);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
+
+async function fetchCoinbaseTicker(symbol: string): Promise<CryptoTicker | null> {
+  const product = COINBASE_PRODUCT_MAP[symbol];
+  if (!product) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const base = `https://api.exchange.coinbase.com/products/${product}`;
+    const [tickerRes, statsRes] = await Promise.all([
+      fetch(`${base}/ticker`, {
+        signal: controller.signal,
+        headers: {Accept: 'application/json'},
+      }),
+      fetch(`${base}/stats`, {
+        signal: controller.signal,
+        headers: {Accept: 'application/json'},
+      }),
+    ]);
+
+    if (!tickerRes.ok || !statsRes.ok) return null;
+
+    const ticker = await tickerRes.json() as {
+      price?: string;
+      bid?: string;
+      ask?: string;
+      volume?: string;
+    };
+    const stats = await statsRes.json() as {
+      open?: string;
+      high?: string;
+      low?: string;
+      last?: string;
+      volume?: string;
+    };
+
+    const price = Number(ticker.price);
+    const bid = Number(ticker.bid);
+    const ask = Number(ticker.ask);
+    const open = Number(stats.open);
+    const high24h = Number(stats.high);
+    const low24h = Number(stats.low);
+    const volume24h = Number(stats.volume ?? ticker.volume);
+
+    if (![price, bid, ask, open, high24h, low24h, volume24h].every(Number.isFinite) ||
+        price <= 0 || bid <= 0 || ask <= 0 || open <= 0 ||
+        high24h <= 0 || low24h <= 0 || volume24h < 0) {
+      return null;
+    }
+
+    const change24h = price - open;
+
+    return {
+      price, bid, ask, change24h,
+      changePercent24h: (change24h / open) * 100,
+      high24h, low24h, volume24h,
+    };
+  } catch (error) {
+    console.warn(`[Coinbase] ${symbol} ticker error:`, error);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function getCandlesForSymbol(
   symbol: string,
   timeframe: Timeframe,
@@ -506,13 +676,19 @@ async function getCandlesForSymbol(
   const instrument = resolveInstrument(symbol);
   const cacheKey = `${instrument.symbol}:${timeframe}:${limit}`;
   const cached = candleCache.get(cacheKey);
+
   if (cached && cached.expiresAt > Date.now()) {
     return cached.data;
   }
 
-  const binanceSym = BINANCE_SYMBOL_MAP[instrument.symbol];
-  if (binanceSym) {
-    const realCandles = await fetchBinanceCandles(binanceSym, timeframe, limit);
+  if (KRAKEN_PAIR_MAP[instrument.symbol]) {
+    let realCandles = await fetchKrakenCandles(instrument.symbol, timeframe, limit);
+
+    if (!realCandles || realCandles.length === 0) {
+      console.warn(`[Crypto] Kraken unavailable for ${instrument.symbol}; trying Coinbase backup.`);
+      realCandles = await fetchCoinbaseCandles(instrument.symbol, timeframe, limit);
+    }
+
     if (realCandles && realCandles.length > 0) {
       const payload = {dataSource: 'real' as DataSourceType, candles: realCandles};
       candleCache.set(cacheKey, {data: payload, expiresAt: Date.now() + 15000});
@@ -557,12 +733,19 @@ async function getQuotes(extraSymbols: string[] = []): Promise<MarketQuote[]> {
         return cached.data;
       }
 
-      const binanceSym = BINANCE_SYMBOL_MAP[inst.symbol];
-      if (binanceSym) {
-        const [ticker, range52w] = await Promise.all([
-          fetchBinanceTicker(binanceSym),
-          fetchBinance52WeekRange(binanceSym),
+      const krakenPair = KRAKEN_PAIR_MAP[inst.symbol];
+      if (krakenPair) {
+        const [krakenTicker, range52w] = await Promise.all([
+          fetchKrakenTicker(inst.symbol),
+          fetchKraken52WeekRange(inst.symbol),
         ]);
+
+        let ticker = krakenTicker;
+        if (!ticker) {
+          console.warn(`[Crypto] Kraken ticker unavailable for ${inst.symbol}; trying Coinbase backup.`);
+          ticker = await fetchCoinbaseTicker(inst.symbol);
+        }
+
         if (ticker) {
           const quote: MarketQuote = {
             symbol: inst.symbol,
@@ -838,7 +1021,7 @@ async function startServer() {
 
   app.get('/api/market/data-status', (_req, res) => {
     res.json({
-      crypto: 'Binance public market data',
+      crypto: 'Kraken primary / Coinbase backup for BTCUSD and ETHUSD; other crypto simulated',
       metalsForex: twelveDataEnabled() ? (TWELVE_DATA_PUBLIC_DISPLAY_LICENSED ? 'Twelve Data licensed public display enabled' : 'Twelve Data local/private preview only') : 'Simulated until a provider key and required license are configured',
       twelveDataConfigured: Boolean(TWELVE_DATA_API_KEY),
       publicDisplayLicensed: TWELVE_DATA_PUBLIC_DISPLAY_LICENSED,
