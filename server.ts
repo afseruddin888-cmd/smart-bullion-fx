@@ -1,4 +1,4 @@
-import express from 'express';
+﻿import express from 'express';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import dotenv from 'dotenv';
@@ -150,6 +150,150 @@ function toUnixSeconds(value: unknown): number {
   return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : Math.floor(Date.now() / 1000);
 }
 
+function toUnixSecondsStrict(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.floor(value > 10_000_000_000 ? value / 1000 : value);
+  }
+  const raw = String(value ?? '').trim();
+  if (!raw) return NaN;
+  if (/^\d+(\.\d+)?$/.test(raw)) {
+    const numeric = Number(raw);
+    return Math.floor(numeric > 10_000_000_000 ? numeric / 1000 : numeric);
+  }
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : NaN;
+}
+
+// BIQUOTE_SERVER_ADAPTER
+const BIQUOTE_INTERVAL: Partial<Record<Timeframe, string>> = {
+  '1m': '1m',
+  '5m': '5m',
+  '15m': '15m',
+  '30m': '30m',
+  '1h': '1h',
+  '4h': '4h',
+  '1d': '1d',
+};
+
+const BIQUOTE_SYMBOLS = new Set(['XAUUSD', 'XAGUSD']);
+
+async function fetchBiquoteJson(url: string): Promise<any | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {Accept: 'application/json'},
+    });
+    if (!response.ok) return null;
+    return await response.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBiquoteQuote(inst: MarketInstrument): Promise<MarketQuote | null> {
+  if (!BIQUOTE_SYMBOLS.has(inst.symbol)) return null;
+
+  const data = await fetchBiquoteJson(`https://biquote.io/api/${inst.symbol}`);
+  if (!data || (data.symbol && data.symbol !== inst.symbol)) return null;
+
+  const bid = Number(data.bid);
+  const ask = Number(data.ask);
+  const mid = Number(data.mid);
+  const changePercent = Number(data.dayDiffPercent);
+  const updatedAt = data.timestamp ? Date.parse(data.timestamp) : NaN;
+  const age = Number(data.quoteAgeSeconds);
+
+  if (
+    !Number.isFinite(bid) || !Number.isFinite(ask) ||
+    !Number.isFinite(mid) || !Number.isFinite(changePercent) ||
+    !Number.isFinite(updatedAt) ||
+    bid <= 0 || ask < bid || mid <= 0 ||
+    data.stale === true ||
+    (Number.isFinite(age) && age > 120) ||
+    Date.now() - updatedAt > 120_000 ||
+    updatedAt > Date.now() + 60_000
+  ) {
+    return null;
+  }
+
+  const previousPrice = mid / (1 + changePercent / 100);
+  const high = Number(data.high);
+  const low = Number(data.low);
+
+  return {
+    symbol: inst.symbol,
+    name: inst.name,
+    category: inst.category,
+    price: Number(mid.toFixed(inst.decimals)),
+    bid: Number(bid.toFixed(inst.decimals)),
+    ask: Number(ask.toFixed(inst.decimals)),
+    change24h: Number((mid - previousPrice).toFixed(inst.decimals)),
+    changePercent24h: Number(changePercent.toFixed(2)),
+    high24h: Number((Number.isFinite(high) && high > 0 ? high : mid).toFixed(inst.decimals)),
+    low24h: Number((Number.isFinite(low) && low > 0 ? low : mid).toFixed(inst.decimals)),
+    high52w: null,
+    low52w: null,
+    volume24h: null,
+    marketStatus: data.marketState === 'open' ? 'open' : 'closed',
+    decimals: inst.decimals,
+    contractSize: inst.contractSize,
+    dataSource: 'indicative',
+    updatedAt,
+  };
+}
+
+async function fetchBiquoteCandles(
+  symbol: string,
+  timeframe: Timeframe,
+  limit: number
+): Promise<CandlePoint[] | null> {
+  const interval = BIQUOTE_INTERVAL[timeframe];
+  if (!BIQUOTE_SYMBOLS.has(symbol) || !interval) return null;
+
+  const safeLimit = Math.max(30, Math.min(500, limit));
+  const url = `https://biquote.io/api/${symbol}/ohlc?interval=${interval}&limit=${safeLimit}`;
+  const data = await fetchBiquoteJson(url);
+
+  if (
+    !data ||
+    (data.symbol && data.symbol !== symbol) ||
+    !Array.isArray(data.bars) ||
+    data.bars.length === 0
+  ) {
+    return null;
+  }
+
+  const candles = data.bars.map((bar: any) => ({
+    time: toUnixSecondsStrict(bar.openTime),
+    open: Number(bar.open),
+    high: Number(bar.high),
+    low: Number(bar.low),
+    close: Number(bar.close),
+    volume: Number(bar.tickVolume ?? bar.volume ?? 0),
+  })).filter((bar: CandlePoint) =>
+    Number.isFinite(bar.time) &&
+    Number.isFinite(bar.open) &&
+    Number.isFinite(bar.high) &&
+    Number.isFinite(bar.low) &&
+    Number.isFinite(bar.close) &&
+    Number.isFinite(bar.volume) &&
+    bar.time > 0 &&
+    bar.open > 0 &&
+    bar.high > 0 &&
+    bar.low > 0 &&
+    bar.close > 0 &&
+    bar.high >= bar.low &&
+    bar.high >= Math.max(bar.open, bar.close) &&
+    bar.low <= Math.min(bar.open, bar.close)
+  ).sort((a: CandlePoint, b: CandlePoint) => a.time - b.time);
+
+  if (candles.length === 0) return null;
+  return candles.slice(-safeLimit);
+}
 async function fetchTwelveDataCandles(symbol: string, timeframe: Timeframe, limit: number): Promise<CandlePoint[] | null> {
   const providerSymbol = TWELVE_DATA_SYMBOL_MAP[symbol];
   const interval = TWELVE_DATA_INTERVAL[timeframe];
@@ -696,6 +840,13 @@ async function getCandlesForSymbol(
     }
   }
 
+  const biquoteCandles = await fetchBiquoteCandles(instrument.symbol, timeframe, limit);
+  if (biquoteCandles && biquoteCandles.length > 0) {
+    const payload = {dataSource: 'indicative' as DataSourceType, candles: biquoteCandles};
+    candleCache.set(cacheKey, {data: payload, expiresAt: Date.now() + 15000});
+    return payload;
+  }
+
   const providerCandles = await fetchTwelveDataCandles(instrument.symbol, timeframe, limit);
   if (providerCandles && providerCandles.length > 0) {
     const payload = {dataSource: 'real' as DataSourceType, candles: providerCandles};
@@ -770,6 +921,12 @@ async function getQuotes(extraSymbols: string[] = []): Promise<MarketQuote[]> {
           quoteCache.set(inst.symbol, {data: quote, expiresAt: Date.now() + 5000});
           return quote;
         }
+      }
+
+      const biquoteQuote = await fetchBiquoteQuote(inst);
+      if (biquoteQuote) {
+        quoteCache.set(inst.symbol, {data: biquoteQuote, expiresAt: Date.now() + 10000});
+        return biquoteQuote;
       }
 
       const providerQuote = await fetchTwelveDataQuote(inst);
@@ -894,11 +1051,10 @@ const REFERENCE_NEWS_DESKS: MarketNewsItem[] = [
   {
     id: 'ref-reuters-commodities',
     title: 'Global Gold & Precious Metals Market Coverage',
-    titleBn: 'Ã Â¦â€ Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¤Ã Â¦Â°Ã Â§ÂÃ Â¦Å“Ã Â¦Â¾Ã Â¦Â¤Ã Â¦Â¿Ã Â¦â€¢ Ã Â¦â€”Ã Â§â€¹Ã Â¦Â²Ã Â§ÂÃ Â¦Â¡ Ã Â¦â€œ Ã Â¦Â¬Ã Â§ÂÃ Â¦Â²Ã Â¦Â¿Ã Â¦Â¯Ã Â¦Â¼Ã Â¦Â¨ Ã Â¦Â®Ã Â¦Â¾Ã Â¦Â°Ã Â§ÂÃ Â¦â€¢Ã Â§â€¡Ã Â¦Å¸ Ã Â¦Â¸Ã Â¦â€šÃ Â¦Â¬Ã Â¦Â¾Ã Â¦Â¦ (Reuters)',
+    titleBn: 'বিশ্বব্যাপী স্বর্ণ ও মূল্যবান ধাতুর বাজার সংবাদ',
     summary:
       'Follow real-time bullion, central bank reserves, and macro metals headlines directly on Reuters Markets.',
-    summaryBn:
-      'Ã Â¦Â¸Ã Â¦Â°Ã Â¦Â¾Ã Â¦Â¸Ã Â¦Â°Ã Â¦Â¿ Reuters Markets-Ã Â¦Â Ã Â¦â€”Ã Â§â€¹Ã Â¦Â²Ã Â§ÂÃ Â¦Â¡, Ã Â¦Â¸Ã Â¦Â¿Ã Â¦Â²Ã Â¦Â­Ã Â¦Â¾Ã Â¦Â° Ã Â¦â€œ Ã Â¦â€¢Ã Â§â€¡Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¦Ã Â§ÂÃ Â¦Â°Ã Â§â‚¬Ã Â§Å¸ Ã Â¦Â¬Ã Â§ÂÃ Â¦Â¯Ã Â¦Â¾Ã Â¦â€šÃ Â¦â€¢Ã Â§â€¡Ã Â¦Â° Ã Â¦Â°Ã Â¦Â¿Ã Â¦Å“Ã Â¦Â¾Ã Â¦Â°Ã Â§ÂÃ Â¦Â­ Ã Â¦Â¸Ã Â¦â€šÃ Â¦â€¢Ã Â§ÂÃ Â¦Â°Ã Â¦Â¾Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¤ Ã Â¦Â®Ã Â§â€šÃ Â¦Â² Ã Â¦Â¸Ã Â¦â€šÃ Â¦Â¬Ã Â¦Â¾Ã Â¦Â¦ Ã Â¦ÂªÃ Â§Å“Ã Â§ÂÃ Â¦Â¨Ã Â¥Â¤',
+    summaryBn: 'স্বর্ণের বাজার, কেন্দ্রীয় ব্যাংকের রিজার্ভ এবং মূল্যবান ধাতু সম্পর্কিত সামষ্টিক অর্থনৈতিক সংবাদ।',
     category: 'bullion',
     relatedSymbol: 'XAUUSD',
     impact: 'high',
@@ -910,11 +1066,10 @@ const REFERENCE_NEWS_DESKS: MarketNewsItem[] = [
   {
     id: 'ref-reuters-fx',
     title: 'Major Currencies & Central Bank Policy Updates',
-    titleBn: 'Ã Â¦Â®Ã Â§â€¡Ã Â¦Å“Ã Â¦Â° Ã Â¦Â«Ã Â¦Â°Ã Â§â€¡Ã Â¦â€¢Ã Â§ÂÃ Â¦Â¸ Ã Â¦ÂªÃ Â§â€¡Ã Â¦Â¯Ã Â¦Â¼Ã Â¦Â¾Ã Â¦Â° Ã Â¦â€œ Ã Â¦â€¢Ã Â§â€¡Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¦Ã Â§ÂÃ Â¦Â°Ã Â§â‚¬Ã Â§Å¸ Ã Â¦Â¬Ã Â§ÂÃ Â¦Â¯Ã Â¦Â¾Ã Â¦â€šÃ Â¦â€¢ Ã Â¦Â¨Ã Â§â‚¬Ã Â¦Â¤Ã Â¦Â¿Ã Â¦Â®Ã Â¦Â¾Ã Â¦Â²Ã Â¦Â¾ (Reuters FX)',
+    titleBn: 'প্রধান মুদ্রা ও কেন্দ্রীয় ব্যাংকের নীতিগত আপডেট',
     summary:
       'Monitor EURUSD, GBPUSD, USDJPY, and G10 monetary policy developments from Reuters Currencies.',
-    summaryBn:
-      'EURUSD, GBPUSD, USDJPY Ã Â¦ÂÃ Â¦Â¬Ã Â¦â€š Ã Â¦Â¬Ã Â¦Â¿Ã Â¦Â¶Ã Â§ÂÃ Â¦Â¬Ã Â¦Â¬Ã Â§ÂÃ Â¦Â¯Ã Â¦Â¾Ã Â¦ÂªÃ Â§â‚¬ Ã Â¦Â®Ã Â§ÂÃ Â¦Â¦Ã Â§ÂÃ Â¦Â°Ã Â¦Â¾Ã Â¦Â¨Ã Â§â‚¬Ã Â¦Â¤Ã Â¦Â¿ Ã Â¦Â¸Ã Â¦â€šÃ Â¦â€¢Ã Â§ÂÃ Â¦Â°Ã Â¦Â¾Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¤ Ã Â¦Â¸Ã Â¦â€šÃ Â¦Â¬Ã Â¦Â¾Ã Â¦Â¦ Ã Â¦Â¦Ã Â§â€¡Ã Â¦â€“Ã Â§ÂÃ Â¦Â¨Ã Â¥Â¤',
+    summaryBn: 'EURUSD, GBPUSD, USDJPY এবং G10 মুদ্রার নীতিগত পরিবর্তনের খবর।',
     category: 'forex',
     relatedSymbol: 'EURUSD',
     impact: 'high',
@@ -926,11 +1081,10 @@ const REFERENCE_NEWS_DESKS: MarketNewsItem[] = [
   {
     id: 'ref-kitco-silver',
     title: 'Silver & Industrial Precious Metals Spot Reports',
-    titleBn: 'Ã Â¦Â¸Ã Â¦Â¿Ã Â¦Â²Ã Â¦Â­Ã Â¦Â¾Ã Â¦Â° (XAGUSD) Ã Â¦â€œ Ã Â¦â€¡Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¡Ã Â¦Â¾Ã Â¦Â¸Ã Â§ÂÃ Â¦Å¸Ã Â§ÂÃ Â¦Â°Ã Â¦Â¿Ã Â¦Â¯Ã Â¦Â¼Ã Â¦Â¾Ã Â¦Â² Ã Â¦Â®Ã Â§â€¡Ã Â¦Å¸Ã Â¦Â¾Ã Â¦Â² Ã Â¦Â®Ã Â¦Â¾Ã Â¦Â°Ã Â§ÂÃ Â¦â€¢Ã Â§â€¡Ã Â¦Å¸ Ã Â¦Â°Ã Â¦Â¿Ã Â¦ÂªÃ Â§â€¹Ã Â¦Â°Ã Â§ÂÃ Â¦Å¸ (Kitco)',
+    titleBn: 'রুপা ও শিল্পে ব্যবহৃত মূল্যবান ধাতুর স্পট মার্কেট প্রতিবেদন',
     summary:
       'Access institutional silver commentary, gold-silver ratio briefs, and mining supply updates on Kitco.',
-    summaryBn:
-      'Kitco-Ã Â¦Â¤Ã Â§â€¡ Ã Â¦Â¸Ã Â¦Â¿Ã Â¦Â²Ã Â¦Â­Ã Â¦Â¾Ã Â¦Â° Ã Â¦Â®Ã Â¦Â¾Ã Â¦Â°Ã Â§ÂÃ Â¦â€¢Ã Â§â€¡Ã Â¦Å¸ Ã Â¦â€œ Ã Â¦â€”Ã Â§â€¹Ã Â¦Â²Ã Â§ÂÃ Â¦Â¡-Ã Â¦Â¸Ã Â¦Â¿Ã Â¦Â²Ã Â¦Â­Ã Â¦Â¾Ã Â¦Â° Ã Â¦Â°Ã Â§â€¡Ã Â¦Â¶Ã Â¦Â¿Ã Â¦â€œ Ã Â¦Â¸Ã Â¦â€šÃ Â¦â€¢Ã Â§ÂÃ Â¦Â°Ã Â¦Â¾Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¤ Ã Â¦Â¨Ã Â¦Â¿Ã Â§Å¸Ã Â¦Â®Ã Â¦Â¿Ã Â¦Â¤ Ã Â¦Â¬Ã Â¦Â¿Ã Â¦Â¶Ã Â§ÂÃ Â¦Â²Ã Â§â€¡Ã Â¦Â·Ã Â¦Â£ Ã Â¦Â¦Ã Â§â€¡Ã Â¦â€“Ã Â§ÂÃ Â¦Â¨Ã Â¥Â¤',
+    summaryBn: 'রুপার বাজার বিশ্লেষণ, Gold-Silver Ratio এবং খনি থেকে সরবরাহের আপডেট।',
     category: 'bullion',
     relatedSymbol: 'XAGUSD',
     impact: 'medium',
@@ -942,11 +1096,10 @@ const REFERENCE_NEWS_DESKS: MarketNewsItem[] = [
   {
     id: 'ref-coindesk-crypto',
     title: 'Bitcoin & Ethereum Institutional Liquidity Briefings',
-    titleBn: 'Ã Â¦Â¬Ã Â¦Â¿Ã Â¦Å¸Ã Â¦â€¢Ã Â§Å¸Ã Â§â€¡Ã Â¦Â¨ Ã Â¦â€œ Ã Â¦â€¡Ã Â¦Â¥Ã Â§â€¡Ã Â¦Â°Ã Â¦Â¿Ã Â§Å¸Ã Â¦Â¾Ã Â¦Â® Ã Â¦Â®Ã Â¦Â¾Ã Â¦Â°Ã Â§ÂÃ Â¦â€¢Ã Â§â€¡Ã Â¦Å¸ Ã Â¦Â¸Ã Â¦â€šÃ Â¦Â¬Ã Â¦Â¾Ã Â¦Â¦ (CoinDesk)',
+    titleBn: 'বিটকয়েন ও ইথেরিয়ামের প্রাতিষ্ঠানিক তারল্য বিশ্লেষণ',
     summary:
       'Read verified digital asset market coverage, ETF flow updates, and macro crypto commentary on CoinDesk.',
-    summaryBn:
-      'CoinDesk-Ã Â¦Â Ã Â¦Â¬Ã Â¦Â¿Ã Â¦Å¸Ã Â¦â€¢Ã Â§Å¸Ã Â§â€¡Ã Â¦Â¨, Ã Â¦â€¡Ã Â¦Â¥Ã Â§â€¡Ã Â¦Â°Ã Â¦Â¿Ã Â§Å¸Ã Â¦Â¾Ã Â¦Â® Ã Â¦â€œ Ã Â¦Â¡Ã Â¦Â¿Ã Â¦Å“Ã Â¦Â¿Ã Â¦Å¸Ã Â¦Â¾Ã Â¦Â² Ã Â¦â€¦Ã Â§ÂÃ Â¦Â¯Ã Â¦Â¾Ã Â¦Â¸Ã Â§â€¡Ã Â¦Å¸ Ã Â¦Â¸Ã Â¦â€šÃ Â¦â€¢Ã Â§ÂÃ Â¦Â°Ã Â¦Â¾Ã Â¦Â¨Ã Â§ÂÃ Â¦Â¤ Ã Â¦Â¨Ã Â¦Â¿Ã Â¦Â°Ã Â§ÂÃ Â¦Â­Ã Â¦Â°Ã Â¦Â¯Ã Â§â€¹Ã Â¦â€”Ã Â§ÂÃ Â¦Â¯ Ã Â¦Â¸Ã Â¦â€šÃ Â¦Â¬Ã Â¦Â¾Ã Â¦Â¦ Ã Â¦ÂªÃ Â§Å“Ã Â§ÂÃ Â¦Â¨Ã Â¥Â¤',
+    summaryBn: 'ডিজিটাল সম্পদের যাচাইকৃত বাজার সংবাদ, ETF প্রবাহ এবং ক্রিপ্টো বাজারের সামষ্টিক বিশ্লেষণ।',
     category: 'crypto',
     relatedSymbol: 'BTCUSD',
     impact: 'medium',
@@ -1104,6 +1257,7 @@ async function startServer() {
 }
 
 startServer();
+
 
 
 
